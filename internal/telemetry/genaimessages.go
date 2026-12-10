@@ -59,9 +59,10 @@ const (
 // A request carries the whole conversation, rebuilt on every model call, so an
 // attribute grows with the session and would eventually exceed what a backend
 // accepts — Cloud Trace discards an attribute value over 64 KiB in full, and
-// silently. Rather than trim, an attribute that does not fit is left unset:
-// losing one span's content is recoverable, and a partial value that claims to
-// be the whole conversation is not. Trimming to fit is worth adding later.
+// silently. An attribute that does not fit is cut down to it by trimToFit,
+// which shortens the largest payloads and marks each one truncated, so a value
+// never claims to be the whole conversation when it is not. An attribute that
+// cannot be cut to fit is left unset.
 const maxContentAttributeBytes = 60 << 10
 
 // unserializablePlaceholder stands in for a tool payload encoding/json rejects.
@@ -83,9 +84,12 @@ type chatMessage struct {
 	FinishReason string `json:"finish_reason,omitempty"`
 }
 
+// textPart, toolCallPart and toolResponsePart carry Truncated when trimToFit cut
+// their payload to fit the attribute; see contenttrim.go.
 type textPart struct {
-	Type    string `json:"type"`
-	Content string `json:"content"`
+	Type      string `json:"type"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
 }
 
 type toolCallPart struct {
@@ -93,6 +97,9 @@ type toolCallPart struct {
 	ID        string          `json:"id,omitempty"`
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments,omitempty"`
+	// Truncated means Arguments is a JSON string holding the start of the
+	// encoded arguments, not the arguments themselves.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 type blobPart struct {
@@ -115,6 +122,9 @@ type toolResponsePart struct {
 	ID       string          `json:"id,omitempty"`
 	Name     string          `json:"name,omitempty"`
 	Response json.RawMessage `json:"response"`
+	// Truncated means Response is a JSON string holding the start of the
+	// encoded response, not the response itself.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // requestContentAttributes returns the gen_ai.system_instructions and
@@ -380,9 +390,9 @@ func schemaFinishReason(resp *model.LLMResponse, err error) string {
 	}
 }
 
-// appendJSON encodes value and appends it to attrs under key, unless it does
-// not fit. See [maxContentAttributeBytes] for why an oversized attribute is
-// dropped rather than trimmed.
+// appendJSON encodes value and appends it to attrs under key. A value over
+// [maxContentAttributeBytes] is shortened where it can be (see trimToFit) and
+// left off the span where it cannot.
 func appendJSON(attrs []attribute.KeyValue, key attribute.Key, value any) []attribute.KeyValue {
 	encoded, err := json.Marshal(value)
 	if err != nil {
@@ -391,7 +401,14 @@ func appendJSON(attrs []attribute.KeyValue, key attribute.Key, value any) []attr
 		return attrs
 	}
 	if len(encoded) > maxContentAttributeBytes {
-		return attrs
+		trimmed, ok := trimContent(key, value, maxContentAttributeBytes)
+		if !ok {
+			return attrs
+		}
+		if encoded, err = json.Marshal(trimmed); err != nil {
+			// Unreachable, as above.
+			return attrs
+		}
 	}
 	return append(attrs, key.String(string(encoded)))
 }
